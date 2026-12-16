@@ -491,8 +491,8 @@ def _compare_parquets(original_parquet_path: Path, pseudon_parquet_path: Path):
 
 
 def _expected_waveform_controller_version() -> str:
-    """The pipeline runs in a container image built from this repo, so it
-    should report the version from our pyproject.toml."""
+    """The pipeline runs in a container image built from this repo, so it should report
+    the version from our pyproject.toml."""
     with open(REPO_ROOT / "pyproject.toml", "rb") as f:
         return tomllib.load(f)["project"]["version"]
 
