@@ -1,18 +1,44 @@
 # Developing the code
 
-## Branches
+## Branches and releases
 
-- `main`: tested and stable version used for releases (runs on the prod environment on the GAE).
-- `dev`: testing area before merging into `main` (runs on the staging environment on the GAE).
-- Your work on feature branches
+`main` is the only long-lived branch. Most work should be merged directly to here, but you could
+consider a project branch for longer and/or riskier work.
 
-You should make a new branch for each feature and use pull requests to `dev` to test it live, then pull requests to `main` once it is fully reviewed and tested.
+Releases are git tags on `main` (`v1.0.0`, `v1.1.0`, ...). Ideally, production always runs on a release tag.
 
 Branch naming convention:
-`<area of code>/<issue number>-name-of-feature` e.g. `api/1003-spc-pain`
-with the `<area of code>` being api or ui for features or bugfix for bugs.
+`<your name>/<issue number>-name-of-feature` e.g. `jeremy/123-low-freq`
 
-Informative commit messages appear in the `git tag` description which we use as release notes and should be comprehensible by the clinicians.
+Merge PRs with a merge commit, so that history is kept.
+
+## Versioning
+
+We use [semantic versioning](https://semver.org). The version lives in `pyproject.toml` (and is mirrored
+in `uv.lock`).
+
+### In every PR
+
+Follow the instructions in the PR template.
+
+Don't change the version number in a feature PR, it causes conflicts between concurrent PRs. Version change happens in the release PR (below).
+
+### Making a release
+
+1. Branch off `main` (e.g. `release/1.1.0`).
+2. Look at the impact of everything under `## Unreleased` in the changelog; the highest impact decides the bump.
+3. Run `uv version --bump major|minor|patch` (this updates both `pyproject.toml` and `uv.lock`).
+4. In `CHANGELOG.md`, rename `## Unreleased` to `## [x.y.z] - YYYY-MM-DD` and start a fresh, empty `## Unreleased` above it.
+   Record the PIXL and private queries commits (as pinned in `.github/workflows/pytest.yml`)
+   and the Emap version that this release was tested with.
+5. Open a PR to `main`; follow normal approval/merge process.
+6. Tag the merge commit and push the tag.
+   ```
+   git switch main && git pull
+   git tag -a vx.y.z -m "<changelog section>"
+   git push origin vx.y.z
+   ```
+7. Deploy the tag to production (`git checkout vx.y.z`); see [deployment](deployment.md).
 
 ## Code style
 
