@@ -2,6 +2,7 @@ import functools
 import json
 import logging
 from decimal import Decimal
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Optional
 
@@ -139,8 +140,12 @@ def csv_to_parquets(
     )
     table = pa.Table.from_pandas(df, schema=schema, preserve_index=True)
 
-    # mark the parquet files themselves as production or not.
-    our_metadata = {"instance_name": settings.INSTANCE_NAME}
+    # mark the parquet files themselves as production or not, and with the version of
+    # the code that produced them.
+    our_metadata = {
+        "instance_name": settings.INSTANCE_NAME,
+        "waveform_controller_version": version("waveform_controller"),
+    }
 
     table = add_waveform_metadata_to_table(table, our_metadata)
 

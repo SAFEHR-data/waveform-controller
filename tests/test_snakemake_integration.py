@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -301,8 +302,11 @@ def test_snakemake_pipeline(tmp_path: Path, background_hasher, monkeypatch):
 
         _compare_original_parquet_to_expected(original_parquet_path, expected_data)
         _compare_parquets(original_parquet_path, pseudon_path)
-        # check metadata showing the instance name is in both parquet files
-        expected_metadata = {"instance_name": "pytest"}
+        # check instance name and code version metadata is in both parquet files
+        expected_metadata = {
+            "instance_name": "pytest",
+            "waveform_controller_version": _expected_waveform_controller_version(),
+        }
         _assert_parquet_footer_waveform_metadata(pseudon_path, expected_metadata)
         _assert_parquet_footer_waveform_metadata(
             original_parquet_path, expected_metadata
@@ -484,6 +488,13 @@ def _compare_parquets(original_parquet_path: Path, pseudon_parquet_path: Path):
             assert all(
                 "SECRET" in str(v) for v in orig_all_values
             ), f"{orig_all_values} in column {column_name} contains SECRET string"
+
+
+def _expected_waveform_controller_version() -> str:
+    """The pipeline runs in a container image built from this repo, so it should report
+    the version from our pyproject.toml."""
+    with open(REPO_ROOT / "pyproject.toml", "rb") as f:
+        return tomllib.load(f)["project"]["version"]
 
 
 def _assert_parquet_footer_waveform_metadata(
