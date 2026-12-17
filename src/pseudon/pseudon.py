@@ -1,13 +1,13 @@
 import functools
 import json
 import logging
+from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Optional
 
 import pandas as pd
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import settings
 
@@ -28,60 +28,35 @@ from .hashing import do_hash
 # See issue #31.
 NUMERIC_VALUES_TYPE = pa.list_(pa.decimal128(9, 4))
 
-# Rows of numeric_values to convert at a time, to limit the size of the intermediate
-# Arrow string arrays.
-NUMERIC_PARSE_BATCH_ROWS = 10_000
+# How many CSV rows' worth of numeric values to hold as Python Decimals at once.
+NUMERIC_VALUES_BATCH_ROWS = 1000
 
 
 def _is_missing_csv_cell(x: Any) -> bool:
     return x is None or x == "" or pd.isna(x)
 
 
-def parse_numeric_values_column(cells: pd.Series) -> pa.ChunkedArray:
-    """Parse a column of JSON number arrays from the CSV (eg. "[1.5, -2.25]") into Arrow
-    decimals. Missing cell -> null; "[]" -> empty list.
+def parse_numeric_values(x: Any) -> Optional[list[Decimal]]:
+    """Parse a JSON array of numbers from CSV into Decimals; empty cell -> None."""
+    if _is_missing_csv_cell(x):
+        return None
+    return list(json.loads(x, parse_float=Decimal, parse_int=Decimal))
 
-    We parse in Arrow rather than with json.loads(..., parse_float=Decimal) because
-    the latter creates a Python Decimal object for each sample (~112 bytes each,
-    including the list pointer), which made peak memory roughly 12-14x the CSV size.
 
-    Values that don't fit NUMERIC_VALUES_TYPE (more than 4 decimal places, or too
-    large) raise pa.ArrowInvalid, just as converting Decimals did.
+def numeric_values_to_arrow(cells: pd.Series) -> pa.ChunkedArray:
+    """Parse the numeric_values column of the CSV into an Arrow column.
+
+    Python Decimals take ~112 bytes per sample, compared to 16 in Arrow, so parsing the
+    whole column into Decimals at once used several GB for large files. Instead, parse a
+    batch of rows at a time and convert each batch to Arrow, so the Decimals for only
+    one batch exist at any time.
     """
-    as_strings = pa.array(cells, type=pa.string(), from_pandas=True)
-    batches = [
-        _parse_numeric_values_batch(as_strings.slice(start, NUMERIC_PARSE_BATCH_ROWS))
-        for start in range(0, len(as_strings), NUMERIC_PARSE_BATCH_ROWS)
-    ]
+    batches = []
+    for start in range(0, len(cells), NUMERIC_VALUES_BATCH_ROWS):
+        batch_cells = cells.iloc[start : start + NUMERIC_VALUES_BATCH_ROWS]
+        batch_values = [parse_numeric_values(cell) for cell in batch_cells]
+        batches.append(pa.array(batch_values, type=NUMERIC_VALUES_TYPE))
     return pa.chunked_array(batches, type=NUMERIC_VALUES_TYPE)
-
-
-def _parse_numeric_values_batch(json_arrays: pa.StringArray) -> pa.Array:
-    stripped = pc.utf8_trim_whitespace(json_arrays)
-    # treat an empty cell as missing
-    null_string = pa.scalar(None, pa.string())
-    stripped = pc.if_else(pc.equal(stripped, ""), null_string, stripped)
-    looks_like_array = pc.and_(
-        pc.starts_with(stripped, "["), pc.ends_with(stripped, "]")
-    )
-    # min_count=0 so that a batch of only missing cells counts as all good
-    if not pc.all(looks_like_array, min_count=0).as_py():
-        bad = stripped.filter(pc.invert(looks_like_array))
-        raise ValueError(f"numeric_values cell is not a JSON array: {bad[0]}")
-
-    # "[1.5, -2.25]" -> "1.5, -2.25" -> ["1.5", "-2.25"] -> decimals
-    inner = pc.utf8_trim(stripped, characters="[] \t\r\n")
-    is_empty_array = pc.equal(inner, "")
-    has_empty_arrays = pc.any(is_empty_array, min_count=0).as_py()
-    if has_empty_arrays:
-        # splitting "" would give [""], which can't be cast; patch these rows up below
-        inner = pc.if_else(is_empty_array, null_string, inner)
-    parsed = pc.split_pattern_regex(inner, r"\s*,\s*").cast(NUMERIC_VALUES_TYPE)
-    if has_empty_arrays:
-        parsed = pc.if_else(
-            is_empty_array, pa.scalar([], type=NUMERIC_VALUES_TYPE), parsed
-        )
-    return parsed
 
 
 def parse_string_values(x: Any) -> Optional[list[str]]:
@@ -167,11 +142,13 @@ def csv_to_parquets(
     # CSV row order follows RabbitMQ arrival, which is not guaranteed chronological.
     df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
 
-    # Parse the numeric values outside pandas to save memory (see
-    # parse_numeric_values_column). Must happen after sorting so the rows line up.
-    numeric_values = parse_numeric_values_column(df["numeric_values"])
-    # Drop the CSV text. from_pandas will produce an all-null column here, which we
-    # then replace with numeric_values.
+    # Convert the numeric values to Arrow separately from the rest of the dataframe,
+    # to save memory (see numeric_values_to_arrow). Must happen after sorting so the
+    # rows line up.
+    numeric_values = numeric_values_to_arrow(df["numeric_values"])
+    # from_pandas can't convert the JSON strings to the schema's list type, so blank
+    # them out: it will produce an all-null column, which we then replace with
+    # numeric_values.
     df["numeric_values"] = None
 
     # Convert pandas DataFrame to pyarrow Table with proper types

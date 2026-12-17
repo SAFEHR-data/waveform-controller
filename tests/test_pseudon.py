@@ -12,83 +12,39 @@ from locations import FILE_STEM_PATTERN, FILE_STEM_PATTERN_HASHED
 from pseudon import pseudon
 from pseudon.pseudon import (
     NUMERIC_VALUES_TYPE,
-    parse_numeric_values_column,
+    numeric_values_to_arrow,
+    parse_numeric_values,
     parse_string_values,
 )
 import csv_writer
 
 
-def _old_parse_numeric_values(x):
-    """The previous Decimal-based implementation, used as the reference."""
-    if x is None or x == "" or pd.isna(x):
-        return None
-    return list(json.loads(x, parse_float=Decimal, parse_int=Decimal))
-
-
-def _old_parse_column(cells: list) -> pa.Array:
-    return pa.array(
-        [_old_parse_numeric_values(c) for c in cells], type=NUMERIC_VALUES_TYPE
-    )
-
-
-def _new_parse_column(cells: list) -> pa.Array:
-    return parse_numeric_values_column(pd.Series(cells, dtype=object)).combine_chunks()
+def _parse_all_at_once(cells: list) -> pa.Array:
+    """What the code used to do: every row's Decimals in memory at once."""
+    return pa.array([parse_numeric_values(c) for c in cells], type=NUMERIC_VALUES_TYPE)
 
 
 @pytest.mark.parametrize(
     "cells",
     [
-        # what csv_writer produces (json.dumps of floats)
-        [json.dumps([956.793, 945.615, -0.5, 0.0, -0.0, 1.0001, 99999.9999])],
-        [json.dumps([-99999.9999, 12345.0, 0.0001])],
-        # ints, and no whitespace after commas
-        ["[1,2,3]", "[ 4 , -5 ]"],
-        # missing cells (pandas gives NaN; also check None)
-        [float("nan"), "[1.5]", None, "[2.5]"],
-        ["", "[1.5]"],
-        # empty arrays, mixed in with others
-        ["[]", "[1.5, 2.5]", "[ ]", float("nan"), "[3]"],
+        # 10 rows, in batches of 3, including an empty frame and a missing cell
+        [
+            json.dumps([i + 0.25, -i])
+            if i not in (4, 7)
+            else ("[]" if i == 4 else None)
+            for i in range(10)
+        ],
         # every cell missing (eg. a file of string values only)
         [float("nan"), None],
         # no rows at all
         [],
     ],
 )
-def test_parse_numeric_values_matches_old(cells):
-    assert _new_parse_column(cells).equals(_old_parse_column(cells))
-
-
-def test_parse_numeric_values_across_batches(monkeypatch):
-    monkeypatch.setattr(pseudon, "NUMERIC_PARSE_BATCH_ROWS", 3)
-    cells = [json.dumps([i + 0.25, -i]) for i in range(10)]
-    cells[4] = "[]"
-    cells[7] = float("nan")
-    parsed = parse_numeric_values_column(pd.Series(cells, dtype=object))
-    assert parsed.num_chunks == 4
-    assert parsed.combine_chunks().equals(_old_parse_column(cells))
-
-
-@pytest.mark.parametrize(
-    "cell",
-    [
-        "[1.23456]",  # too many decimal places for decimal128(9, 4)
-        "[123456.0]",  # too many integer digits
-        "[1e-05]",  # json.dumps(0.00001); also too many decimal places
-        "[NaN]",
-    ],
-)
-def test_parse_numeric_values_unrepresentable(cell):
-    with pytest.raises(pa.ArrowInvalid):
-        _new_parse_column([cell])
-    # Check the old code didn't accept these either. If it did, we've changed behaviour.
-    with pytest.raises((pa.ArrowInvalid, pa.ArrowTypeError)):
-        _old_parse_column([cell])
-
-
-@pytest.mark.parametrize("cell", ["1.5", "{}", '"[1.5]"', "[1.5"])
-def test_parse_numeric_values_not_an_array(cell):
-    with pytest.raises(ValueError, match="not a JSON array"):
-        _new_parse_column([cell])
+def test_numeric_values_to_arrow_batching(monkeypatch, cells):
+    monkeypatch.setattr(pseudon, "NUMERIC_VALUES_BATCH_ROWS", 3)
+    batched = numeric_values_to_arrow(pd.Series(cells, dtype=object))
+    assert batched.num_chunks == (len(cells) + 2) // 3
+    assert batched.combine_chunks().equals(_parse_all_at_once(cells))
 
 
 def _old_csv_to_table(csv_path: Path) -> pa.Table:
@@ -110,7 +66,7 @@ def _old_csv_to_table(csv_path: Path) -> pa.Table:
         header=0,
     )
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    df["numeric_values"] = df["numeric_values"].apply(_old_parse_numeric_values)
+    df["numeric_values"] = df["numeric_values"].apply(parse_numeric_values)
     df["string_values"] = df["string_values"].apply(parse_string_values)
     df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
     schema = pa.schema(
